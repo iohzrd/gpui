@@ -1,3 +1,21 @@
+# gpui 0.2.2 with UI scaling
+
+gpui 0.2.2 from crates.io with `Window::set_ui_scale` and `Window::ui_scale`, a zoom of
+the whole window. Commit 497d64a holds the unmodified crates.io package; `git diff 497d64a`
+shows every change.
+
+- `src/window.rs`: the rendering scale factor is the display's times the UI scale. The
+  viewport size, pointer positions and pixel scroll deltas are divided by it
+  (`Window::unscale_input`); positions sent to the platform (window menu, client inset, IME
+  position) are multiplied by it.
+- `src/platform.rs`: IME bounds sent to the platform are multiplied by the UI scale, IME
+  points from the platform are divided by it.
+- `src/taffy.rs`: `f32` literal suffixes for the `float_literal_f32_fallback` warning.
+
+The upstream README follows.
+
+---
+
 # Welcome to GPUI!
 
 GPUI is a hybrid immediate and retained mode, GPU accelerated, UI framework

@@ -11,7 +11,7 @@ use crate::{
     MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, PromptButton, PromptLevel, Quad,
     Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
-    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
+    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, ScrollDelta, Shadow,
     SharedString, Size, StrikethroughStyle, Style, SubscriberSet, Subscription, SystemWindowTab,
     SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextStyle, TextStyleRefinement,
     TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
@@ -856,6 +856,8 @@ pub struct Window {
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
+    /// Application zoom: logical pixels per platform logical pixel (see [`Window::set_ui_scale`]).
+    ui_scale: f32,
     pub(crate) bounds_observers: SubscriberSet<(), AnyObserver>,
     appearance: WindowAppearance,
     pub(crate) appearance_observers: SubscriberSet<(), AnyObserver>,
@@ -1239,6 +1241,7 @@ impl Window {
             modifiers,
             capslock,
             scale_factor,
+            ui_scale: 1.0,
             bounds_observers: SubscriberSet::new(),
             appearance,
             appearance_observers: SubscriberSet::new(),
@@ -1673,8 +1676,8 @@ impl Window {
     }
 
     fn bounds_changed(&mut self, cx: &mut App) {
-        self.scale_factor = self.platform_window.scale_factor();
-        self.viewport_size = self.platform_window.content_size();
+        self.scale_factor = self.platform_window.scale_factor() * self.ui_scale;
+        self.viewport_size = self.platform_window.content_size() / self.ui_scale;
         self.display_id = self.platform_window.display().map(|display| display.id());
 
         self.refresh();
@@ -1744,7 +1747,8 @@ impl Window {
 
     /// Opens the native title bar context menu, useful when implementing client side decorations (Wayland and X11)
     pub fn show_window_menu(&self, position: Point<Pixels>) {
-        self.platform_window.show_window_menu(position)
+        self.platform_window
+            .show_window_menu(position * self.ui_scale)
     }
 
     /// Tells the compositor to take control of window movement (Wayland and X11)
@@ -1757,7 +1761,7 @@ impl Window {
     /// When using client side decorations, set this to the width of the invisible decorations (Wayland and X11)
     pub fn set_client_inset(&mut self, inset: Pixels) {
         self.client_inset = Some(inset);
-        self.platform_window.set_client_inset(inset);
+        self.platform_window.set_client_inset(inset * self.ui_scale);
     }
 
     /// Returns the client_inset value by [`Self::set_client_inset`].
@@ -1814,6 +1818,74 @@ impl Window {
     /// be rendered as two pixels on screen.
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// Application zoom set by [`Self::set_ui_scale`]; 1 by default.
+    pub fn ui_scale(&self) -> f32 {
+        self.ui_scale
+    }
+
+    /// Zooms the whole window by `scale` (clamped to 0.25..=4): layout, text and input work
+    /// in pixels `scale` times the size of the platform's logical pixels, and rendering uses
+    /// the display scale factor times `scale`, so text and paths stay sharp.
+    pub fn set_ui_scale(&mut self, scale: f32) {
+        let scale = scale.clamp(0.25, 4.0);
+        if (scale - self.ui_scale).abs() < f32::EPSILON {
+            return;
+        }
+        self.mouse_position = self.mouse_position * (self.ui_scale / scale);
+        self.ui_scale = scale;
+        self.scale_factor = self.platform_window.scale_factor() * scale;
+        self.viewport_size = self.platform_window.content_size() / scale;
+        self.refresh();
+    }
+
+    /// `event` with positions and pixel scroll deltas from platform logical pixels to window
+    /// pixels (divided by the UI scale).
+    fn unscale_input(&self, event: PlatformInput) -> PlatformInput {
+        if self.ui_scale == 1.0 {
+            return event;
+        }
+        let k = 1.0 / self.ui_scale;
+        match event {
+            PlatformInput::MouseDown(mut e) => {
+                e.position = e.position * k;
+                PlatformInput::MouseDown(e)
+            }
+            PlatformInput::MouseUp(mut e) => {
+                e.position = e.position * k;
+                PlatformInput::MouseUp(e)
+            }
+            PlatformInput::MouseMove(mut e) => {
+                e.position = e.position * k;
+                PlatformInput::MouseMove(e)
+            }
+            PlatformInput::MouseExited(mut e) => {
+                e.position = e.position * k;
+                PlatformInput::MouseExited(e)
+            }
+            PlatformInput::ScrollWheel(mut e) => {
+                e.position = e.position * k;
+                if let ScrollDelta::Pixels(delta) = e.delta {
+                    e.delta = ScrollDelta::Pixels(delta * k);
+                }
+                PlatformInput::ScrollWheel(e)
+            }
+            PlatformInput::FileDrop(drop) => PlatformInput::FileDrop(match drop {
+                FileDropEvent::Entered { position, paths } => FileDropEvent::Entered {
+                    position: position * k,
+                    paths,
+                },
+                FileDropEvent::Pending { position } => FileDropEvent::Pending {
+                    position: position * k,
+                },
+                FileDropEvent::Submit { position } => FileDropEvent::Submit {
+                    position: position * k,
+                },
+                FileDropEvent::Exited => FileDropEvent::Exited,
+            }),
+            other => other,
+        }
     }
 
     /// The size of an em for the base font of the application. Adjusting this value allows the
@@ -3585,6 +3657,7 @@ impl Window {
         // Handlers may set this to true by calling `prevent_default`.
         self.default_prevented = false;
 
+        let event = self.unscale_input(event);
         let event = match event {
             // Track the mouse position with our own state, since accessing the platform
             // API for the mouse position can only occur on the main thread.
@@ -4128,6 +4201,7 @@ impl Window {
         self.on_next_frame(|window, cx| {
             if let Some(mut input_handler) = window.platform_window.take_input_handler() {
                 if let Some(bounds) = input_handler.selected_bounds(window, cx) {
+                    let bounds = bounds / (1.0 / window.ui_scale);
                     window.platform_window.update_ime_position(bounds);
                 }
                 window.platform_window.set_input_handler(input_handler);
